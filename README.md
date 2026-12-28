@@ -15,12 +15,13 @@ One command scans your Firebase project for open Firestore / Storage / Realtime 
 
 ```
 FIREBASE SECURITY CHECK  ./my-app
-Critical: 3   Warnings: 5   OK: 1
+Critical: 4   Warnings: 4   OK: 1
 
 CRITICAL
-  1. firestore.rules:6  Test-mode rule (open to everyone until 2026-11-30) — already expired
-  2. firestore.rules:9  `allow read` without any condition on /users/
-  3. src/firebase.js:4  Generic secret assignment found (PRIV…)
+  1. storage.rules:5  Any signed-in user can write everything under /{allPaths=**} (and anyone can create an account)
+  2. firestore.rules:6  Test-mode rule (open to everyone until 2026-11-30), already expired, app is probably broken
+  3. firestore.rules:9  `allow read` without any condition on /users/{userId}
+  4. src/firebase.js:4  Generic secret assignment found (PRIV…)
 
 WARNINGS
   1. storage.rules  Storage uploads have no file size limit
