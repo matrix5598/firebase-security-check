@@ -11,7 +11,7 @@ Usage:
   python3 firebase_check.py . --fail-on warning   # exit 1 on warnings too
 
 Exit code: 0 = no critical findings, 1 = critical findings (or warnings with --fail-on warning)
-Read-only, offline, no dependencies. By Genzlabs, https://genzlabs.de (MIT license)
+Read-only, offline, no dependencies. macOS, Linux and Windows. By Genzlabs, https://genzlabs.de (MIT license)
 """
 from __future__ import annotations
 
@@ -19,9 +19,12 @@ import argparse
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 from datetime import datetime
+
+__version__ = "1.1.0"
 
 SKIP_DIRS = {"node_modules", ".git", "build", "dist", ".next", ".dart_tool", "Pods", ".gradle",
              "vendor", "__pycache__", ".venv", "venv", "coverage", ".firebase", "ios/Pods"}
@@ -36,7 +39,13 @@ SECRET_PATTERNS = [
     ("Stripe restricted key", re.compile(r"rk_live_[0-9a-zA-Z]{16,}")),
     ("OpenAI API key", re.compile(r"sk-(?:proj-)?[A-Za-z0-9_\-]{30,}")),
     ("Anthropic API key", re.compile(r"sk-ant-[A-Za-z0-9_\-]{30,}")),
-    ("Private key block", re.compile(r"-----BEGIN (?:RSA |EC )?PRIVATE KEY-----")),
+    ("Private key block", re.compile(r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----")),
+    ("Stripe webhook secret", re.compile(r"whsec_[0-9a-zA-Z]{24,}")),
+    ("GitHub token", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36}\b|\bgithub_pat_[A-Za-z0-9_]{60,}")),
+    ("Slack token", re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{20,}")),
+    ("SendGrid API key", re.compile(r"\bSG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}\b")),
+    ("Google OAuth client secret", re.compile(r"\bGOCSPX-[A-Za-z0-9_-]{28}\b")),
+    ("Supabase/JWT service role key", re.compile(r"(?i)service_?role[\w\"' ]{0,20}[:=]\s*['\"]eyJ[A-Za-z0-9_-]{20,}\.")),
     ("AWS secret access key", re.compile(r"(?i)aws_secret_access_key\s*[:=]\s*['\"]?[A-Za-z0-9/+]{40}")),
     ("Generic secret assignment", re.compile(r"(?i)\b(?:secret|private)_?key\s*[:=]\s*['\"][A-Za-z0-9_\-/+=]{24,}['\"]")),
 ]
@@ -59,20 +68,31 @@ def mask(s: str) -> str:
 
 
 def walk(root: str):
-    for dirpath, dirnames, filenames in os.walk(root):
+    for dirpath, dirnames, filenames in os.walk(root):  # does not follow directory symlinks
         dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS and not d.startswith(".") or d in (".github",)]
         for name in filenames:
             yield os.path.join(dirpath, name)
 
 
 def read(path: str) -> str | None:
+    """Read a regular file. Symlinks, FIFOs and devices are skipped (a repo could link /dev/zero)."""
     try:
-        if os.path.getsize(path) > MAX_BYTES:
+        st = os.lstat(path)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_BYTES:
             return None
         with open(path, "r", encoding="utf-8", errors="ignore") as fh:
-            return fh.read()
+            return fh.read(MAX_BYTES)
     except OSError:
         return None
+
+
+def safe_text(s: object) -> str:
+    """Remove terminal control characters so file names cannot fake the report."""
+    return re.sub(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]", "?", str(s))
+
+
+def short_scope(scope: str) -> str:
+    return re.sub(r"^/databases/\{\w+\}/documents|^/b/\{\w+\}/o", "", scope) or "/"
 
 
 def line_of(text: str, idx: int) -> int:
@@ -80,59 +100,205 @@ def line_of(text: str, idx: int) -> int:
 
 
 def strip_comments(rules: str) -> str:
-    rules = re.sub(r"/\*.*?\*/", lambda m: "\n" * m.group(0).count("\n"), rules, flags=re.S)
-    return re.sub(r"//[^\n]*", "", rules)
+    # keep string literals intact, replace comments by the same number of newlines
+    out, i, n = [], 0, len(rules)
+    while i < n:
+        c = rules[i]
+        if c in "'\"":
+            j = i + 1
+            while j < n and rules[j] != c and rules[j] != "\n":
+                j += 2 if rules[j] == "\\" else 1
+            out.append(rules[i:j + 1])
+            i = j + 1
+        elif rules.startswith("//", i):
+            j = rules.find("\n", i)
+            i = n if j < 0 else j
+        elif rules.startswith("/*", i):
+            j = rules.find("*/", i + 2)
+            j = n if j < 0 else j + 2
+            out.append("\n" * rules.count("\n", i, j))
+            i = j
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out)
+
+
+MATCH_RE = re.compile(r"match\s+((?:[^\s{}]|\{[^{}]*\})+)\s*\{")
+ALLOW_RE = re.compile(r"\ballow\s+([a-z][a-z, ]*?)\s*(?::\s*if\b\s*(.*?))?\s*(?:;|(?=\n\s*(?:allow\b|match\b|function\b|\}))|(?=\}))",
+                      re.S)
+FUNC_RE = re.compile(r"function\s+(\w+)\s*\(\s*\)\s*\{\s*return\s+(.*?);?\s*\}", re.S)
+AUTH_PART = re.compile(r"request\.auth(?:\.uid)?\s*!=\s*null|null\s*!=\s*request\.auth(?:\.uid)?|"
+                       r"request\.auth\.token\.email_verified(?:\s*==\s*true)?|"
+                       r"request\.auth\.token\.firebase\.sign_in_provider\s*!=\s*['\"]anonymous['\"]")
+RECURSIVE = re.compile(r"\{\w+=\*\*\}")
+
+
+def allow_scopes(body: str):
+    """Yield (match_offset, ops, condition, full_scope) with the scope built from nested match blocks."""
+    headers = {m.start(): m for m in MATCH_RE.finditer(body)}
+    allows = {m.start(): m for m in ALLOW_RE.finditer(body)}
+    stack: list[str | None] = []
+    i, n = 0, len(body)
+    while i < n:
+        if i in headers:
+            m = headers[i]
+            stack.append(m.group(1))
+            i = m.end()
+            continue
+        if i in allows:
+            m = allows[i]
+            scope = "".join(p for p in stack if p) or "?"
+            yield m.start(), m.group(1), m.group(2), scope
+            i = m.end()
+            continue
+        c = body[i]
+        if c == "{":
+            stack.append(None)
+        elif c == "}" and stack:
+            stack.pop()
+        i += 1
+
+
+def simplify(cond: str, funcs: dict[str, str]) -> str:
+    c = " ".join(cond.split())
+    for _ in range(3):  # inline argument-free helper functions such as isSignedIn()
+        c2 = re.sub(r"\b(\w+)\(\s*\)", lambda m: "(" + funcs[m.group(1)] + ")" if m.group(1) in funcs else m.group(0), c)
+        if c2 == c:
+            break
+        c = c2
+    while c.startswith("(") and c.endswith(")") and balanced(c[1:-1]):
+        c = c[1:-1].strip()
+    return c
+
+
+def balanced(s: str) -> bool:
+    depth = 0
+    for ch in s:
+        depth += (ch == "(") - (ch == ")")
+        if depth < 0:
+            return False
+    return depth == 0
+
+
+def top_level(cond: str, op: str) -> list[str]:
+    parts, depth, cur, i = [], 0, [], 0
+    while i < len(cond):
+        ch = cond[i]
+        depth += (ch == "(") - (ch == ")")
+        if depth == 0 and cond.startswith(op, i):
+            parts.append("".join(cur).strip())
+            cur, i = [], i + len(op)
+            continue
+        cur.append(ch)
+        i += 1
+    parts.append("".join(cur).strip())
+    return parts
+
+
+def always_true(cond: str) -> bool:
+    for part in top_level(cond, "||"):
+        p = part.strip()
+        while p.startswith("(") and p.endswith(")") and balanced(p[1:-1]):
+            p = p[1:-1].strip()
+        if p == "true" or re.fullmatch(r"(\w+|\d+|'[^']*'|\"[^\"]*\")\s*==\s*\1", p) or \
+                re.fullmatch(r"!\s*false", p):
+            return True
+        ands = top_level(p, "&&")
+        if len(ands) > 1 and all(always_true(a) for a in ands):
+            return True
+    return False
+
+
+def auth_only(cond: str) -> bool:
+    parts = top_level(cond, "&&")
+    return all(AUTH_PART.fullmatch(p.strip("() ")) for p in parts)
 
 
 def check_rules(path: str, rel: str, text: str, rep: Report) -> None:
     body = strip_comments(text)
-    # allow ...: if true;  or  allow ...;  (no condition)
-    for m in re.finditer(r"allow\s+([a-z, ]+?)\s*(?::\s*if\s+(.+?))?;", body, flags=re.S):
-        ops = m.group(1).replace(" ", "")
-        cond = (m.group(2) or "true").strip()
-        ln = line_of(body, m.start())
+    funcs = {m.group(1): " ".join(m.group(2).split()) for m in FUNC_RE.finditer(body)}
+    for pos, ops_raw, cond_raw, scope in allow_scopes(body):
+        ops = ops_raw.replace(" ", "")
+        cond = simplify(cond_raw or "true", funcs)
+        ln = line_of(body, pos)
         writes = any(o in ops for o in ("write", "create", "update", "delete"))
-        context = body[max(0, m.start() - 400):m.start()]
-        match_paths = re.findall(r"match\s+(/[^\s{]+)", context)
-        scope = match_paths[-1] if match_paths else "?"
-        if cond == "true":
-            level = "critical" if writes or "{document=**}" in scope or "{allPaths=**}" in scope else "warning"
-            if not writes and any(c in scope.lower() for c in PRIVATE_COLLECTIONS):
-                level = "critical"
-            rep.add(level, rel, ln, f"`allow {ops}` without any condition on {scope}",
+        recursive = bool(RECURSIVE.search(scope))
+        private = any(re.search(r"/" + c + r"(/|$|\{)", scope.lower()) for c in PRIVATE_COLLECTIONS)
+        if always_true(cond):
+            level = "critical" if writes or recursive or private else "warning"
+            what = "without any condition" if cond == "true" else f"with a condition that is always true (`{cond[:60]}`)"
+            rep.add(level, rel, ln, f"`allow {ops}` {what} on {short_scope(scope)}",
                     "Require auth and ownership, e.g. `allow read, write: if request.auth != null && request.auth.uid == userId;`")
-        elif re.search(r"request\.time\s*<\s*timestamp\.date\(\s*(\d{4})\s*,\s*(\d{1,2})\s*,\s*(\d{1,2})", cond):
-            y, mo, d = map(int, re.search(r"timestamp\.date\(\s*(\d{4})\s*,\s*(\d{1,2})\s*,\s*(\d{1,2})", cond).groups())
-            expired = datetime(y, mo, d) < datetime.now()
+        elif re.search(r"request\.time\s*<\s*timestamp\.date\(", cond):
+            dm = re.search(r"timestamp\.date\(\s*(\d{4})\s*,\s*(\d{1,2})\s*,\s*(\d{1,2})", cond)
+            until, expired = "a fixed date", False
+            if dm:
+                y, mo, d = map(int, dm.groups())
+                try:
+                    expired = datetime(y, mo, d) < datetime.now()
+                    until = f"{y}-{mo:02d}-{d:02d}"
+                except ValueError:
+                    pass
             rep.add("critical", rel, ln,
-                    f"Test-mode rule (open to everyone until {y}-{mo:02d}-{d:02d}){' — already expired, app is probably broken' if expired else ''}",
+                    f"Test-mode rule (open to everyone until {until}){', already expired, app is probably broken' if expired else ''}",
                     "Replace test mode with real rules per collection before launch.")
-        elif writes and re.fullmatch(r"request\.auth\s*!=\s*null", cond) and ("{document=**}" in scope or "{allPaths=**}" in scope):
-            rep.add("critical", rel, ln, f"Any signed-in user can write everything under {scope}",
-                    "Check ownership: `request.auth.uid == resource.data.ownerId` (update/delete) and `request.resource.data.ownerId == request.auth.uid` (create).")
-        elif writes and re.fullmatch(r"request\.auth\s*!=\s*null", cond):
-            rep.add("warning", rel, ln, f"Writes on {scope} only check that a user is signed in, not who owns the data",
+        elif auth_only(cond) and (recursive or (private and not writes)):
+            verb = "write" if writes else "read"
+            rep.add("critical", rel, ln,
+                    f"Any signed-in user can {verb} everything under {short_scope(scope)} (and anyone can create an account)",
+                    "Check ownership: `request.auth.uid == resource.data.ownerId` (read/update/delete) and "
+                    "`request.resource.data.ownerId == request.auth.uid` (create).")
+        elif writes and auth_only(cond):
+            rep.add("warning", rel, ln, f"Writes on {short_scope(scope)} only check that a user is signed in, not who owns the data",
                     "Add an ownership check against request.auth.uid.")
-    if rel.endswith("storage.rules") and "request.resource.size" not in body and re.search(r"allow\s+[a-z, ]*write", body):
+    if (rel.endswith("storage.rules") or "firebase.storage" in body) and "request.resource.size" not in body \
+            and re.search(r"allow\s+[a-z, ]*(write|create|update)", body):
         rep.add("warning", rel, None, "Storage uploads have no file size limit",
                 "Add `request.resource.size < 10 * 1024 * 1024 && request.resource.contentType.matches('image/.*')`.")
 
 
 def check_rtdb(rel: str, text: str, rep: Report) -> None:
     try:
-        data = json.loads(text)
+        data = json.loads(strip_comments(text))
     except Exception:
+        rep.add("warning", rel, None, "Realtime Database rules could not be parsed, they were NOT checked",
+                "Fix the JSON syntax (the Firebase CLI would reject it too) and run the check again.")
         return
-    rules = data.get("rules", {})
-    for k in (".read", ".write"):
-        if rules.get(k) in (True, "true"):
-            rep.add("critical", rel, None, f"Realtime Database root `{k}` is true: the whole database is public",
-                    "Set root rules to false and open only specific paths with auth checks.")
+    rules = data.get("rules", {}) if isinstance(data, dict) else {}
+
+    def walk_rules(node, path):
+        if not isinstance(node, dict):
+            return
+        for k in (".read", ".write"):
+            v = node.get(k)
+            if v is None:
+                continue
+            expr = " ".join(str(v).split()).lower()
+            shown = path or "/"
+            if v is True or expr == "true" or always_true(expr):
+                level = "critical" if not path or k == ".write" or "$" in path or \
+                    any(c in path.lower() for c in PRIVATE_COLLECTIONS) else "warning"
+                rep.add(level, rel, None, f"Realtime Database `{k}` is true at {shown}: "
+                        + ("the whole database is public" if not path else "this path is public"),
+                        "Set it to false and open only specific paths with auth checks.")
+            elif re.fullmatch(r"auth\s*!=\s*null|auth\.uid\s*!=\s*null|null\s*!=\s*auth", expr) and \
+                    (not path or k == ".write" and path.count("/") <= 1):
+                rep.add("critical" if not path else "warning", rel, None,
+                        f"Realtime Database `{k}` at {shown} only checks that a user is signed in",
+                        "Compare with the owner: `\"$uid\": {\".write\": \"auth != null && auth.uid == $uid\"}`.")
+        for k, v in node.items():
+            if not k.startswith("."):
+                walk_rules(v, f"{path}/{k}")
+
+    walk_rules(rules, "")
 
 
 def tracked_files(root: str) -> set[str]:
     try:
-        out = subprocess.run(["git", "-C", root, "ls-files"], capture_output=True, text=True, timeout=10)
+        # an untrusted repo can set core.fsmonitor to a command: disable it and hooks
+        out = subprocess.run(["git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=" + os.devnull,
+                              "-C", root, "ls-files"], capture_output=True, text=True, timeout=10)
         if out.returncode == 0:
             return {os.path.normpath(p) for p in out.stdout.splitlines()}
     except Exception:
@@ -146,6 +312,18 @@ def scan(root: str) -> Report:
     tracked = tracked_files(root)
     in_git = bool(tracked)
     found_rules = False
+    rtdb_files = set()
+    fj = read(os.path.join(root, "firebase.json"))
+    if fj:
+        try:
+            conf = json.loads(fj)
+            dbs = conf.get("database") if isinstance(conf, dict) else None
+            for db in (dbs if isinstance(dbs, list) else [dbs]):
+                if isinstance(db, dict) and isinstance(db.get("rules"), str):
+                    rtdb_files.add(os.path.normpath(db["rules"]))
+        except ValueError:
+            rep.add("warning", "firebase.json", None, "firebase.json could not be parsed",
+                    "Fix the JSON syntax so the rule files it points to can be checked.")
     app_check = False
     has_client_config = False
 
@@ -162,7 +340,7 @@ def scan(root: str) -> Report:
         if name in ("firestore.rules", "storage.rules") or name.endswith(".rules"):
             found_rules = True
             check_rules(path, rel, text, rep)
-        if name == "database.rules.json":
+        if name == "database.rules.json" or os.path.normpath(rel) in rtdb_files:
             found_rules = True
             check_rtdb(rel, text, rep)
 
@@ -171,7 +349,7 @@ def scan(root: str) -> Report:
         if CLIENT_HINT.search(text):
             has_client_config = True
 
-        if ext == ".json" and '"type": "service_account"' in text.replace("'", '"') and '"private_key"' in text:
+        if ext == ".json" and re.search(r"[\"']type[\"']\s*:\s*[\"']service_account[\"']", text) and "private_key" in text:
             committed = (not in_git) or (os.path.normpath(rel) in tracked)
             rep.add("critical", rel, None,
                     "Service account key file in the project" + (" and tracked by git" if in_git and committed else ""),
@@ -214,7 +392,8 @@ def scan(root: str) -> Report:
 
 def print_report(rep: Report, root: str) -> None:
     R, Y, G, B, X = "\033[31m", "\033[33m", "\033[32m", "\033[1m", "\033[0m"
-    if not sys.stdout.isatty():
+    win_plain = os.name == "nt" and not (os.environ.get("WT_SESSION") or os.environ.get("TERM"))
+    if not sys.stdout.isatty() or os.environ.get("NO_COLOR") or win_plain:
         R = Y = G = B = X = ""
     print(f"\n{B}FIREBASE SECURITY CHECK{X}  {os.path.abspath(root)}")
     print(f"{R}Critical: {rep.count('critical')}{X}   {Y}Warnings: {rep.count('warning')}{X}   {G}OK: {rep.count('ok')}{X}\n")
@@ -224,8 +403,8 @@ def print_report(rep: Report, root: str) -> None:
             continue
         print(f"{color}{B}{title}{X}")
         for i, f in enumerate(items, 1):
-            loc = f["file"] + (f":{f['line']}" if f["line"] else "")
-            print(f"  {i}. {loc}  {f['problem']}")
+            loc = safe_text(f["file"]) + (f":{f['line']}" if f["line"] else "")
+            print(f"  {i}. {loc}  {safe_text(f['problem'])}")
             print(f"     Fix: {f['fix']}")
         print()
     if rep.count("critical") == 0 and rep.count("warning") == 0:
@@ -235,9 +414,15 @@ def print_report(rep: Report, root: str) -> None:
 
 
 def main() -> None:
+    for stream in (sys.stdout, sys.stderr):  # Windows consoles: never crash on "…"
+        try:
+            stream.reconfigure(errors="replace")
+        except (AttributeError, ValueError):
+            pass
     ap = argparse.ArgumentParser(description="Scan a Firebase project for common security holes.")
     ap.add_argument("path", nargs="?", default=".")
     ap.add_argument("--json", action="store_true")
+    ap.add_argument("--version", action="version", version=f"firebase-security-check {__version__}")
     ap.add_argument("--fail-on", choices=["critical", "warning"], default="critical")
     a = ap.parse_args()
     if not os.path.isdir(a.path):
@@ -245,7 +430,7 @@ def main() -> None:
         sys.exit(2)
     rep = scan(a.path)
     if a.json:
-        print(json.dumps({"critical": rep.count("critical"), "warnings": rep.count("warning"), "findings": rep.findings}, indent=2))
+        print(json.dumps({"version": __version__, "critical": rep.count("critical"), "warnings": rep.count("warning"), "findings": rep.findings}, indent=2))
     else:
         print_report(rep, a.path)
     bad = rep.count("critical") + (rep.count("warning") if a.fail_on == "warning" else 0)
